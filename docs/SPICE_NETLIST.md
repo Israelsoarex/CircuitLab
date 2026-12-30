@@ -37,7 +37,7 @@ manufacturer-qualified model. Supply a vendor model through
 `SpiceCompilerOptions.modelDefinitions` for accurate work.
 
 For AC analysis, AC voltage sources also receive a small-signal `AC` magnitude
-and phase value. A circuit without a GND symbol receives a warning because
+and phase value. A circuit without a GND symbol is marked invalid because
 ngspice may report a singular matrix for a floating circuit.
 
 ## Example
