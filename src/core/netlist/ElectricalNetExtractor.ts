@@ -61,6 +61,15 @@ function samePoint(a: Point, b: Point): boolean {
     Math.abs(a.y - b.y) <= EPSILON;
 }
 
+function snapTerminalToEditorGrid(point: Point): Point {
+  // Viewport snaps terminal taps to GRID_UNIT before storing wire endpoints.
+  const gridUnit = 10;
+  return {
+    x: Math.round(point.x / gridUnit) * gridUnit,
+    y: Math.round(point.y / gridUnit) * gridUnit,
+  };
+}
+
 /** True only when point lies on a segment; callers deliberately test wire endpoints. */
 function pointOnSegment(point: Point, start: Point, end: Point): boolean {
   const cross =
@@ -87,10 +96,10 @@ function wirePointKey(wireId: string, index: number): string {
  *
  * Connectivity rules:
  * - Every polyline is electrically continuous along its own points.
- * - Different wires connect when their vertices share a coordinate.
- * - A wire endpoint touching the interior of another wire segment is a junction.
- * - Two segments crossing in their interiors do NOT connect.
- * - A component terminal connects only when it coincides with a wire endpoint.
+ * - Different wires connect when an endpoint touches another wire (endpoint
+ *   or segment interior). Interior-to-interior crossings do not connect.
+ * - A component terminal connects only when a wire endpoint reaches its
+ *   grid-snapped terminal coordinate (the editor snaps terminal taps).
  * - Every GND symbol belongs to the global SPICE node 0.
  */
 export function extractElectricalNets(
@@ -100,9 +109,6 @@ export function extractElectricalNets(
   const sets = new DisjointSet();
   const diagnostics: NetlistDiagnostic[] = [];
   const terminalReferences: TerminalReference[] = [];
-  const terminalCoordinates = new Map<string, Point>();
-  const wirePointCoordinates = new Map<string, Point>();
-  const wireById = new Map(wires.map((wire) => [wire.id, wire]));
 
   const allTerminals = components.flatMap((component) =>
     getComponentTerminals(component).map((terminal) => ({
@@ -114,7 +120,6 @@ export function extractElectricalNets(
   for (const { component, terminal } of allTerminals) {
     const key = terminalKey(component.id, terminal.terminalId);
     sets.add(key);
-    terminalCoordinates.set(key, terminal);
     terminalReferences.push({
       componentId: component.id,
       componentLabel: component.label,
@@ -137,27 +142,10 @@ export function extractElectricalNets(
     wire.points.forEach((point, index) => {
       const key = wirePointKey(wire.id, index);
       sets.add(key);
-      wirePointCoordinates.set(key, point);
       if (index > 0) {
         sets.union(key, wirePointKey(wire.id, index - 1));
       }
     });
-  }
-
-  // A shared vertex is an explicit junction between different wire objects.
-  const verticesByCoordinate = new Map<string, string[]>();
-  for (const wire of wires) {
-    wire.points.forEach((point, index) => {
-      const key = coordinateKey(point);
-      const entries = verticesByCoordinate.get(key) ?? [];
-      entries.push(wirePointKey(wire.id, index));
-      verticesByCoordinate.set(key, entries);
-    });
-  }
-  for (const entries of verticesByCoordinate.values()) {
-    for (let index = 1; index < entries.length; index += 1) {
-      sets.union(entries[0], entries[index]);
-    }
   }
 
   // A wire endpoint may explicitly terminate on the interior of another wire.
@@ -196,10 +184,11 @@ export function extractElectricalNets(
       const lastIndex = wire.points.length - 1;
       const last = wire.points[lastIndex];
 
-      if (samePoint(terminal, first)) {
+      const snappedTerminal = snapTerminalToEditorGrid(terminal);
+      if (samePoint(snappedTerminal, first)) {
         sets.union(key, wirePointKey(wire.id, 0));
       }
-      if (samePoint(terminal, last)) {
+      if (samePoint(snappedTerminal, last)) {
         sets.union(key, wirePointKey(wire.id, lastIndex));
       }
     }
@@ -311,12 +300,6 @@ export function extractElectricalNets(
       });
     }
   }
-
-  // Keep these maps intentionally used in the extraction path to make
-  // the geometric identity rules explicit and easy to extend.
-  void terminalCoordinates;
-  void wirePointCoordinates;
-  void wireById;
 
   return { nets, terminalNodes, diagnostics };
 }
