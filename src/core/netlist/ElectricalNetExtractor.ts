@@ -10,10 +10,6 @@ import type {
 
 const EPSILON = 1e-6;
 
-function coordinateKey(point: Point): string {
-  return `${Math.round(point.x / EPSILON)},${Math.round(point.y / EPSILON)}`;
-}
-
 function terminalKey(componentId: string, terminalId: string): string {
   return `terminal:${componentId}:${terminalId}`;
 }
