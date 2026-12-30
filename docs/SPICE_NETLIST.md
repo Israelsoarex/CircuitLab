@@ -12,9 +12,9 @@ The first netlist compiler is a pure TypeScript layer. It does not execute ngspi
 ## Connectivity policy
 
 - Every wire polyline is continuous.
-- Different wire objects connect at shared vertices.
-- A wire endpoint touching another wire segment is a junction.
-- Interior-to-interior crossings are not connected.
+- Different wire objects connect when an endpoint touches another wire (at an endpoint or along a segment).
+- Interior-to-interior crossings are not connected, even if the paths cross geometrically.
+- Component terminals are matched against the grid-snapped wire endpoint used by the current editor.
 - Component terminals connect only at wire endpoints.
 - Every GND symbol maps to the global SPICE node `0`.
 
@@ -35,6 +35,10 @@ This uses the existing component terminal geometry in
 The current diode default is a generic 1N4148-like approximation. It is not a
 manufacturer-qualified model. Supply a vendor model through
 `SpiceCompilerOptions.modelDefinitions` for accurate work.
+
+For AC analysis, AC voltage sources also receive a small-signal `AC` magnitude
+and phase value. A circuit without a GND symbol receives a warning because
+ngspice may report a singular matrix for a floating circuit.
 
 ## Example
 
