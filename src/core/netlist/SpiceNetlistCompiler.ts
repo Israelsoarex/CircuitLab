@@ -20,6 +20,12 @@ function safeIdentifier(value: string, fallback: string): string {
   return /^[A-Za-z_]/.test(cleaned) ? cleaned : fallback;
 }
 
+function safeModelIdentifier(value: string): string {
+  // SPICE model names commonly begin with a digit (for example 1N4148).
+  const cleaned = value.replace(/[^A-Za-z0-9_]/g, '_');
+  return cleaned || 'D_CIRCUITLAB';
+}
+
 function addDiagnostic(
   diagnostics: NetlistDiagnostic[],
   severity: 'error' | 'warning',
@@ -99,6 +105,16 @@ export function compileSpiceNetlist(
   const modelDefinitions = [...(options.modelDefinitions ?? [])];
   const usedLabels = new Set<string>();
 
+  if (components.some((component) => component.type !== 'gnd') &&
+      !components.some((component) => component.type === 'gnd')) {
+    addDiagnostic(
+      diagnostics,
+      'warning',
+      'missing-ground',
+      'Nenhum símbolo GND foi encontrado. O circuito pode ficar flutuante e o ngspice pode reportar matriz singular.',
+    );
+  }
+
   for (const component of components) {
     if (component.type === 'gnd') continue;
 
@@ -157,8 +173,11 @@ export function compileSpiceNetlist(
         const offset = parameter(component, 'offset') ?? 0;
         if (amplitude !== null && frequency !== null &&
             validatePositive(frequency, component, 'Frequência', diagnostics)) {
+          const acSmallSignal = options.analysis?.type === 'ac'
+            ? ` AC ${numberText(amplitude)} ${numberText(phase)}`
+            : '';
           lines.push(
-            `V${label.replace(/^V/i, '')} ${n1} ${n2} SIN(${numberText(offset)} ${numberText(amplitude)} ${numberText(frequency)} 0 0 ${numberText(phase)})`,
+            `V${label.replace(/^V/i, '')} ${n1} ${n2} SIN(${numberText(offset)} ${numberText(amplitude)} ${numberText(frequency)} 0 0 ${numberText(phase)})${acSmallSignal}`,
           );
         }
         break;
@@ -199,7 +218,7 @@ export function compileSpiceNetlist(
       }
 
       case 'diode': {
-        const model = safeIdentifier(component.model ?? 'D_CIRCUITLAB', 'D_CIRCUITLAB');
+        const model = safeModelIdentifier(component.model ?? 'D_CIRCUITLAB');
         lines.push(`D${label.replace(/^D/i, '')} ${n1} ${n2} ${model}`);
         const hasDefinition = modelDefinitions.some((definition) =>
           new RegExp(`^\\s*\\.model\\s+${model}\\b`, 'i').test(definition),
