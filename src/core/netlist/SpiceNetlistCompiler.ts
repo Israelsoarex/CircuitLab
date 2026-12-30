@@ -109,7 +109,7 @@ export function compileSpiceNetlist(
       !components.some((component) => component.type === 'gnd')) {
     addDiagnostic(
       diagnostics,
-      'warning',
+      'error',
       'missing-ground',
       'Nenhum símbolo GND foi encontrado. O circuito pode ficar flutuante e o ngspice pode reportar matriz singular.',
     );
@@ -210,7 +210,7 @@ export function compileSpiceNetlist(
             const pulseWidth = duty * period;
             const edge = Math.min(1e-9, period * 0.01);
             lines.push(
-              `V${label.replace(/^VP?/i, '')} ${n1} ${n2} PULSE(0 ${numberText(amplitude)} ${numberText(delay)} ${numberText(edge)} ${numberText(edge)} ${numberText(pulseWidth)} ${numberText(period)})`,
+              `V${label.replace(/^V/i, '')} ${n1} ${n2} PULSE(0 ${numberText(amplitude)} ${numberText(delay)} ${numberText(edge)} ${numberText(edge)} ${numberText(pulseWidth)} ${numberText(period)})`,
             );
           }
         }
