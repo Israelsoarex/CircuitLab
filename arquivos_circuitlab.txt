@@ -1,0 +1,2594 @@
+
+
+==================================================
+ARQUIVO: src/components/editor/CircularValueSelector.tsx
+==================================================
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  View,
+  Text,
+  Pressable,
+  StyleSheet,
+  PanResponder,
+} from 'react-native';
+
+import Svg, { Circle, Line, Polygon } from 'react-native-svg';
+import type { ElectricalParameter } from '../../types/circuit';
+
+interface Props {
+  parameter: ElectricalParameter;
+  onChange: (parameter: ElectricalParameter) => void;
+}
+
+const SIZE = 204;
+const CENTER = SIZE / 2;
+const TAU = Math.PI * 2;
+
+// Mantissa decimal fina: 1.00 .. 9.99  → 900 passos por faixa.
+// Cada passo = 0.01 da mantissa = 1 unidade no último dígito (100m → 101m).
+const MANTISSA_STEPS = 900;
+const LOG_STEP_ANGLE = TAU / MANTISSA_STEPS;
+
+const RANGES: Record<string, { min: number; max: number }> = {
+  resistance: { min: 1e-6, max: 1e9 },
+  capacitance: { min: 1e-15, max: 1e3 },
+  inductance: { min: 1e-12, max: 1e6 },
+  frequency: { min: 1, max: 1e9 },
+  current: { min: 1e-9, max: 1e6 },
+  voltage: { min: 1e-6, max: 1e9 },
+};
+
+const SUFFIX: Record<string, string> = {
+  resistance: 'Ω',
+  capacitance: 'F',
+  inductance: 'H',
+  voltage: 'V',
+  current: 'A',
+  frequency: 'Hz',
+};
+
+const PREFIXES = [
+  { value: 1e9, prefix: 'G' },
+  { value: 1e6, prefix: 'M' },
+  { value: 1e3, prefix: 'k' },
+  { value: 1, prefix: '' },
+  { value: 1e-3, prefix: 'm' },
+  { value: 1e-6, prefix: 'µ' },
+  { value: 1e-9, prefix: 'n' },
+  { value: 1e-12, prefix: 'p' },
+  { value: 1e-15, prefix: 'f' },
+];
+
+function clamp(v: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function normalizeAngle(v: number) {
+  while (v > Math.PI) v -= TAU;
+  while (v < -Math.PI) v += TAU;
+  return v;
+}
+
+function isSigned(p: ElectricalParameter) {
+  return p.dimension === 'voltage' && (p.key === 'offset' || p.key === 'voltage');
+}
+
+function isZeroBased(p: ElectricalParameter) {
+  return p.key === 'amplitude';
+}
+
+function getRange(p: ElectricalParameter) {
+  if (p.dimension === 'duty_cycle') return { min: 0, max: 1 };
+  if (p.dimension === 'phase') return { min: -36000, max: 36000 };
+  if (isSigned(p)) return { min: -1e9, max: 1e9 };
+  if (isZeroBased(p)) return { min: 0, max: 1e9 };
+  return RANGES[p.dimension] ?? { min: 1e-6, max: 1e9 };
+}
+
+function getBaseExponent(p: ElectricalParameter) {
+  const minimum = RANGES[p.dimension]?.min ?? 1e-6;
+  return Math.floor(Math.log10(minimum) / 3) * 3;
+}
+
+function magnitudeAt(index: number, baseExponent: number) {
+  const safeIndex = Math.max(0, Math.floor(index));
+  const range = Math.floor(safeIndex / MANTISSA_STEPS);
+  const mantissa = (safeIndex % MANTISSA_STEPS) / 100 + 1; // 1.00..9.99
+  return mantissa * Math.pow(10, baseExponent + range * 3);
+}
+
+function getMaximumMagnitudeIndex(p: ElectricalParameter) {
+  const range = getRange(p);
+  const base = getBaseExponent(p);
+  for (let i = 0; i < 20000; i++) {
+    if (magnitudeAt(i, base) >= range.max) return i;
+  }
+  return 19999;
+}
+
+function getIndexBounds(p: ElectricalParameter) {
+  if (p.dimension === 'phase') return { min: -36000, max: 36000 };
+  if (p.dimension === 'duty_cycle') return { min: 0, max: 100 };
+
+  const maxMagnitude = getMaximumMagnitudeIndex(p);
+  if (isSigned(p)) return { min: -(maxMagnitude + 1), max: maxMagnitude + 1 };
+  if (isZeroBased(p)) return { min: 0, max: maxMagnitude + 1 };
+  return { min: 0, max: maxMagnitude };
+}
+
+function nearestMagnitudeIndex(value: number, p: ElectricalParameter) {
+  const base = getBaseExponent(p);
+  const maximum = getMaximumMagnitudeIndex(p);
+  if (!Number.isFinite(value) || value <= 0) return 0;
+
+  let bestIndex = 0;
+  let bestDistance = Infinity;
+  for (let i = 0; i <= maximum; i++) {
+    const candidate = magnitudeAt(i, base);
+    const distance = Math.abs(candidate - value);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = i;
+    }
+  }
+  return bestIndex;
+}
+
+function indexFromValue(value: number, p: ElectricalParameter) {
+  if (p.dimension === 'phase') return Math.round(value);
+  if (p.dimension === 'duty_cycle') return Math.round(value * 100);
+  if (isSigned(p)) {
+    if (value === 0) return 0;
+    const mi = nearestMagnitudeIndex(Math.abs(value), p);
+    return value < 0 ? -(mi + 1) : mi + 1;
+  }
+  if (isZeroBased(p)) {
+    if (value <= 0) return 0;
+    return nearestMagnitudeIndex(value, p) + 1;
+  }
+  return nearestMagnitudeIndex(value, p);
+}
+
+function valueFromIndex(index: number, p: ElectricalParameter) {
+  const bounds = getIndexBounds(p);
+  const safeIndex = clamp(Math.round(index), bounds.min, bounds.max);
+
+  if (p.dimension === 'phase') return safeIndex;
+  if (p.dimension === 'duty_cycle') return safeIndex / 100;
+
+  const base = getBaseExponent(p);
+  if (isSigned(p)) {
+    if (safeIndex === 0) return 0;
+    const magnitude = magnitudeAt(Math.abs(safeIndex) - 1, base);
+    return safeIndex < 0 ? -magnitude : magnitude;
+  }
+  if (isZeroBased(p)) {
+    if (safeIndex === 0) return 0;
+    return magnitudeAt(safeIndex - 1, base);
+  }
+  return magnitudeAt(safeIndex, base);
+}
+
+function formatValue(value: number, p: ElectricalParameter) {
+  if (!Number.isFinite(value)) return '0';
+  if (p.dimension === 'phase') return `${Math.round(value)}°`;
+  if (p.dimension === 'duty_cycle') return `${Number((value * 100).toFixed(2))}%`;
+  if (value === 0) return `0 ${SUFFIX[p.dimension] ?? ''}`;
+
+  const absolute = Math.abs(value);
+  const unit = SUFFIX[p.dimension] ?? '';
+  const prefix =
+    PREFIXES.find((item) => absolute >= item.value) ??
+    PREFIXES[PREFIXES.length - 1];
+  const displayed = value / prefix.value;
+  const rounded = Number(displayed.toPrecision(4));
+  return `${rounded} ${prefix.prefix}${unit}`;
+}
+
+function initialIndex(p: ElectricalParameter) {
+  return indexFromValue(p.siValue, p);
+}
+
+export function formatParameter(p: ElectricalParameter) {
+  return formatValue(p.siValue, p);
+}
+
+export default function CircularValueSelector({ parameter, onChange }: Props) {
+  const [index, setIndex] = useState(() => initialIndex(parameter));
+  const [rotation, setRotation] = useState(0);
+
+  const indexRef = useRef(index);
+  const rotationRef = useRef(0);
+
+  // Centro do dial em coordenadas de página.
+  const centerPage = useRef({ x: 0, y: 0 });
+  const originReady = useRef(false);
+
+  // Último ângulo do dedo (radianos).
+  const lastFingerAngle = useRef<number | null>(null);
+
+  // Offset entre o ângulo do dedo e a rotação visual do ponteiro.
+  // Garante que o ponteiro nunca "pule" ao encostar o dedo.
+  const pointerOffset = useRef(0);
+
+  // Acumulador de delta angular para decidir passos.
+  const accumulated = useRef(0);
+
+  const parameterRef = useRef(parameter);
+  const callbackRef = useRef(onChange);
+  const lastKey = useRef(parameter.key);
+
+  // Ref do View do dial para medir origem.
+  const dialRef = useRef<View>(null);
+
+  parameterRef.current = parameter;
+  callbackRef.current = onChange;
+
+  useEffect(() => {
+    if (lastKey.current === parameter.key) return;
+    lastKey.current = parameter.key;
+
+    const next = initialIndex(parameter);
+    indexRef.current = next;
+    setIndex(next);
+
+    rotationRef.current = 0;
+    setRotation(0);
+    accumulated.current = 0;
+    lastFingerAngle.current = null;
+    pointerOffset.current = 0;
+  }, [parameter.key]);
+
+  const commit = useCallback((requested: number) => {
+    const current = parameterRef.current;
+    const bounds = getIndexBounds(current);
+    const nextIndex = clamp(Math.round(requested), bounds.min, bounds.max);
+    if (nextIndex === indexRef.current) return false;
+
+    indexRef.current = nextIndex;
+    setIndex(nextIndex);
+    callbackRef.current({
+      ...current,
+      siValue: valueFromIndex(nextIndex, current),
+    });
+    return true;
+  }, []);
+
+  const stepAngleFor = (p: ElectricalParameter) => {
+    if (p.dimension === 'phase') return TAU / 360;
+    if (p.dimension === 'duty_cycle') return TAU / 100;
+    return LOG_STEP_ANGLE;
+  };
+
+  const measureCenter = () => {
+    dialRef.current?.measureInWindow((x, y, w, h) => {
+      centerPage.current = { x: x + w / 2, y: y + h / 2 };
+      originReady.current = true;
+    });
+  };
+
+  const angleAt = (pageX: number, pageY: number) =>
+    Math.atan2(pageY - centerPage.current.y, pageX - centerPage.current.x);
+
+  // Ponteiro segue o dedo 1:1 enquanto não bate no limite.
+  const onFingerMove = (pageX: number, pageY: number) => {
+    if (!originReady.current) return;
+
+    const angle = angleAt(pageX, pageY);
+
+    if (lastFingerAngle.current === null) {
+      lastFingerAngle.current = angle;
+      // Encosta o ponteiro no dedo sem pular: offset = ângulo - rotação atual.
+      pointerOffset.current = rotationRef.current - angle;
+      return;
+    }
+
+    const delta = normalizeAngle(angle - lastFingerAngle.current);
+    lastFingerAngle.current = angle;
+
+    if (delta === 0) return;
+
+    const current = parameterRef.current;
+    const bounds = getIndexBounds(current);
+    const stepAngle = stepAngleFor(current);
+
+    const currentIndex = indexRef.current;
+    const atMin = currentIndex <= bounds.min;
+    const atMax = currentIndex >= bounds.max;
+
+    // Se o dedo quer girar além do limite, o ponteiro PARA (não acompanha).
+    const tryingPastMin = atMin && delta < 0;
+    const tryingPastMax = atMax && delta > 0;
+
+    if (tryingPastMin || tryingPastMax) {
+      accumulated.current = 0;
+      // Atualiza o offset para que quando o dedo voltar o ponteiro
+      // continue de onde parou, sem salto.
+      pointerOffset.current = rotationRef.current - angle;
+      return;
+    }
+
+    accumulated.current += delta;
+
+    const crossed = Math.trunc(accumulated.current / stepAngle);
+    if (crossed !== 0) {
+      const nextIndex = clamp(currentIndex + crossed, bounds.min, bounds.max);
+      commit(nextIndex);
+      accumulated.current -= crossed * stepAngle;
+    }
+
+    // Ponteiro acompanha o dedo exatamente.
+    // Mas se a gente acabou de bater no limite, congela no ângulo-limite.
+    const newIndex = indexRef.current;
+    const hitLimit =
+      (newIndex === bounds.min && delta < 0) ||
+      (newIndex === bounds.max && delta > 0);
+
+    if (hitLimit) {
+      // Não atualiza rotation: ponteiro fica parado no limite.
+      pointerOffset.current = rotationRef.current - angle;
+      accumulated.current = 0;
+    } else {
+      const nextRotation = angle + pointerOffset.current;
+      rotationRef.current = nextRotation;
+      setRotation(nextRotation);
+    }
+  };
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => true,
+        onMoveShouldSetPanResponder: () => true,
+
+        onPanResponderGrant: (e) => {
+          const { pageX, pageY } = e.nativeEvent;
+          lastFingerAngle.current = null;
+          accumulated.current = 0;
+
+          if (!originReady.current) {
+            measureCenter();
+            // Espera medir; guarda posição inicial.
+            setTimeout(() => {
+              if (!originReady.current) return;
+              const angle = angleAt(pageX, pageY);
+              lastFingerAngle.current = angle;
+              pointerOffset.current = rotationRef.current - angle;
+            }, 0);
+          } else {
+            const angle = angleAt(pageX, pageY);
+            lastFingerAngle.current = angle;
+            pointerOffset.current = rotationRef.current - angle;
+          }
+        },
+
+        onPanResponderMove: (e) => {
+          const { pageX, pageY } = e.nativeEvent;
+          onFingerMove(pageX, pageY);
+        },
+
+        onPanResponderRelease: () => {
+          lastFingerAngle.current = null;
+          accumulated.current = 0;
+        },
+
+        onPanResponderTerminate: () => {
+          lastFingerAngle.current = null;
+          accumulated.current = 0;
+        },
+      }),
+    [],
+  );
+
+  const numberLabels = Array.from({ length: 9 }, (_, i) => {
+    const angle = (i / 9) * TAU - Math.PI / 2;
+    const radius = 78;
+    return {
+      value: i + 1,
+      x: CENTER + Math.cos(angle) * radius - 9,
+      y: CENTER + Math.sin(angle) * radius - 9,
+    };
+  });
+
+  const pointerDegrees = Number.isFinite(rotation)
+    ? (rotation * 180) / Math.PI
+    : 0;
+
+  const displayedValue = formatValue(parameter.siValue, parameter);
+
+  const changeOneStep = (direction: -1 | 1) => {
+    const current = parameterRef.current;
+    const bounds = getIndexBounds(current);
+    const next = clamp(indexRef.current + direction, bounds.min, bounds.max);
+    if (next === indexRef.current) return;
+
+    commit(next);
+    rotationRef.current += direction * stepAngleFor(current);
+    setRotation(rotationRef.current);
+    accumulated.current = 0;
+  };
+
+  return (
+    <View style={styles.container}>
+      <View
+        ref={dialRef}
+        style={styles.dialGesture}
+        onLayout={measureCenter}
+        {...panResponder.panHandlers}
+      >
+        <Svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} style={StyleSheet.absoluteFill}>
+          <Circle
+            cx={CENTER}
+            cy={CENTER}
+            r={91}
+            fill="rgba(12,24,39,0.78)"
+            stroke="rgba(135,170,205,0.8)"
+            strokeWidth={2}
+          />
+          {Array.from({ length: 36 }, (_, i) => {
+            const angle = (i / 36) * TAU - Math.PI / 2;
+            const major = i % 4 === 0;
+            const r1 = major ? 77 : 83;
+            const r2 = 88;
+            return (
+              <Line
+                key={i}
+                x1={CENTER + Math.cos(angle) * r1}
+                y1={CENTER + Math.sin(angle) * r1}
+                x2={CENTER + Math.cos(angle) * r2}
+                y2={CENTER + Math.sin(angle) * r2}
+                stroke="#B9D4EE"
+                strokeWidth={major ? 2 : 1}
+                opacity={major ? 0.9 : 0.4}
+                strokeLinecap="round"
+              />
+            );
+          })}
+        </Svg>
+      </View>
+
+      <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+        {numberLabels.map((item) => (
+          <View key={item.value} style={[styles.numberButton, { left: item.x, top: item.y }]}>
+            <Text style={styles.number}>{item.value}</Text>
+          </View>
+        ))}
+      </View>
+
+      <View
+        pointerEvents="box-none"
+        style={[
+          styles.rotatingLayer,
+          { transform: [{ rotate: `${pointerDegrees}deg` }] },
+        ]}
+      >
+        <Svg width={SIZE} height={SIZE} viewBox={`0 0 ${SIZE} ${SIZE}`} pointerEvents="none">
+          <Line
+            x1={CENTER}
+            y1={CENTER + 5}
+            x2={CENTER}
+            y2={CENTER - 67}
+            stroke="#FFD43B"
+            strokeWidth={4}
+            strokeLinecap="round"
+          />
+          <Polygon
+            points={`${CENTER},${CENTER - 82} ${CENTER - 9},${CENTER - 62} ${CENTER + 9},${CENTER - 62}`}
+            fill="#FFD43B"
+          />
+          <Circle cx={CENTER} cy={CENTER} r={5} fill="#FFD43B" />
+        </Svg>
+
+        <Pressable
+          style={[styles.rotatingButton, styles.minusButton]}
+          onPress={() => changeOneStep(-1)}
+          hitSlop={8}
+        >
+          <Text style={styles.stepText}>−</Text>
+        </Pressable>
+
+        <Pressable
+          style={[styles.rotatingButton, styles.plusButton]}
+          onPress={() => changeOneStep(1)}
+          hitSlop={8}
+        >
+          <Text style={styles.stepText}>+</Text>
+        </Pressable>
+      </View>
+
+      <View pointerEvents="none" style={styles.center}>
+        <Text style={styles.value} numberOfLines={1}>{displayedValue}</Text>
+        <Text style={styles.name} numberOfLines={1}>{parameter.name}</Text>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    position: 'absolute',
+    right: 8,
+    bottom: 8,
+    width: SIZE,
+    height: SIZE,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 1000,
+    elevation: 12,
+  },
+  dialGesture: { position: 'absolute', width: SIZE, height: SIZE },
+  rotatingLayer: {
+    position: 'absolute',
+    width: SIZE,
+    height: SIZE,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  numberButton: {
+    position: 'absolute',
+    width: 18,
+    height: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  number: { color: '#E2EDF8', fontSize: 10, fontWeight: '700' },
+  center: {
+    position: 'absolute',
+    width: 96,
+    height: 96,
+    borderRadius: 48,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(13,29,47,0.97)',
+    borderWidth: 1,
+    borderColor: 'rgba(150,190,225,0.7)',
+    paddingHorizontal: 6,
+  },
+  value: { color: '#FFFFFF', fontSize: 16, fontWeight: 'bold', textAlign: 'center' },
+  name: { color: '#AFC5DE', fontSize: 10, marginTop: 4, textAlign: 'center' },
+  rotatingButton: {
+    position: 'absolute',
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(30,53,76,0.98)',
+    borderWidth: 1,
+    borderColor: 'rgba(150,190,225,0.8)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  minusButton: { left: 23, top: CENTER - 17 },
+  plusButton: { right: 23, top: CENTER - 17 },
+  stepText: { color: '#FFFFFF', fontSize: 24, lineHeight: 28, fontWeight: '500' },
+});
+
+==================================================
+ARQUIVO: src/components/editor/componentDefaults.ts
+==================================================
+
+import type {
+  CircuitComponent,
+  ElectricalParameter,
+} from '../../types/circuit';
+
+import type { ComponentType } from './ComponentPalette';
+
+function parameter(
+  key: string,
+  name: string,
+  dimension: ElectricalParameter['dimension'],
+  siValue: number,
+  displayUnit: string,
+): ElectricalParameter {
+  return {
+    key,
+    name,
+    dimension,
+    siValue,
+    displayUnit,
+  };
+}
+
+export function createDefaultParameters(
+  type: ComponentType,
+): ElectricalParameter[] {
+  switch (type) {
+    case 'resistor':
+      return [
+        parameter('resistance', 'Resistência', 'resistance', 1000, 'kΩ'),
+      ];
+
+    case 'capacitor':
+      return [
+        parameter('capacitance', 'Capacitância', 'capacitance', 1e-6, 'µF'),
+      ];
+
+    case 'inductor':
+      return [
+        parameter('inductance', 'Indutância', 'inductance', 1e-3, 'mH'),
+      ];
+
+    case 'dc_source':
+      return [
+        parameter('voltage', 'Tensão', 'voltage', 5, 'V'),
+      ];
+
+    case 'ac_source':
+      return [
+        parameter('amplitude', 'Amplitude', 'voltage', 5, 'V'),
+        parameter('frequency', 'Frequência', 'frequency', 60, 'Hz'),
+        parameter('phase', 'Fase', 'phase', 0, '°'),
+        parameter('offset', 'Offset DC', 'voltage', 0, 'V'),
+      ];
+
+    case 'current_source':
+      return [
+        parameter('current', 'Corrente', 'current', 0.01, 'mA'),
+      ];
+
+    case 'pwm_source':
+      return [
+        parameter('amplitude', 'Amplitude', 'voltage', 5, 'V'),
+        parameter('frequency', 'Frequência', 'frequency', 1000, 'kHz'),
+        parameter('dutyCycle', 'Ciclo ativo', 'duty_cycle', 0.5, '%'),
+        parameter('phase', 'Fase', 'phase', 0, '°'),
+      ];
+
+    case 'diode':
+      return [
+        parameter('forwardVoltage', 'Queda direta', 'voltage', 0.7, 'V'),
+      ];
+
+    case 'gnd':
+      return [];
+
+    default:
+      return [];
+  }
+}
+
+function defaultDisplayValue(type: ComponentType): string {
+  switch (type) {
+    case 'resistor':
+      return '1 kΩ';
+    case 'capacitor':
+      return '1 µF';
+    case 'inductor':
+      return '1 mH';
+    case 'dc_source':
+      return '5 V';
+    case 'ac_source':
+      return '5 V · 60 Hz';
+    case 'current_source':
+      return '10 mA';
+    case 'pwm_source':
+      return '5 V · 1 kHz';
+    case 'diode':
+      return '0.7 V';
+    case 'gnd':
+      return '';
+    default:
+      return '';
+  }
+}
+
+export function createDefaultComponent(
+  id: string,
+  type: ComponentType,
+  x: number,
+  y: number,
+  label: string,
+): CircuitComponent {
+  return {
+    id,
+    type,
+    x,
+    y,
+    rotation: 0,
+    flipX: false,
+    flipY: false,
+    label,
+    value: defaultDisplayValue(type),
+    parameters: createDefaultParameters(type),
+    model: type === 'diode' ? '1N4148' : undefined,
+    showLabel: true,
+    showValue: true,
+    locked: false,
+  };
+}
+
+
+==================================================
+ARQUIVO: src/components/editor/componentGeometry.ts
+==================================================
+
+import type { CircuitComponent } from '../../types/circuit';
+import type { ComponentType } from './ComponentPalette';
+
+import { GRID_WIDTH, GRID_HEIGHT } from './Grid';
+
+// Cada quadradinho menor da grade mede 10 unidades.
+export const GRID_UNIT = 10;
+
+// Dimensões de cada componente em quadradinhos menores.
+export interface Footprint {
+  columns: number;
+  rows: number;
+}
+
+export const COMPONENT_FOOTPRINTS: Record<ComponentType, Footprint> = {
+  ac_source: { columns: 4, rows: 4 },
+  capacitor: { columns: 4, rows: 4 },
+  current_source: { columns: 4, rows: 4 },
+  diode: { columns: 4, rows: 4 },
+  dc_source: { columns: 4, rows: 4 },
+  gnd: { columns: 4, rows: 4 },
+  inductor: { columns: 4, rows: 4 },
+  pwm_source: { columns: 4, rows: 4 },
+  resistor: { columns: 4, rows: 4 },
+};
+
+export interface ComponentBounds {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export function getFootprint(type: ComponentType): Footprint {
+  return COMPONENT_FOOTPRINTS[type];
+}
+
+export function getComponentBounds(
+  component: Pick<CircuitComponent, 'type' | 'x' | 'y'>,
+): ComponentBounds {
+  const footprint = getFootprint(component.type);
+
+  const width = footprint.columns * GRID_UNIT;
+  const height = footprint.rows * GRID_UNIT;
+
+  return {
+    left: component.x,
+    top: component.y,
+    right: component.x + width,
+    bottom: component.y + height,
+  };
+}
+
+// Verifica se dois footprints ocupam alguma área em comum.
+// Encostar nas bordas é permitido.
+export function intersects(
+  a: ComponentBounds,
+  b: ComponentBounds,
+): boolean {
+  return (
+    a.left < b.right &&
+    a.right > b.left &&
+    a.top < b.bottom &&
+    a.bottom > b.top
+  );
+}
+
+export function isInsideGrid(
+  component: Pick<CircuitComponent, 'type' | 'x' | 'y'>,
+): boolean {
+  const bounds = getComponentBounds(component);
+
+  return (
+    bounds.left >= 0 &&
+    bounds.top >= 0 &&
+    bounds.right <= GRID_WIDTH &&
+    bounds.bottom <= GRID_HEIGHT
+  );
+}
+
+export function hasCollision(
+  candidate: CircuitComponent,
+  components: CircuitComponent[],
+): boolean {
+  const candidateBounds = getComponentBounds(candidate);
+
+  return components.some((other) => {
+    if (other.id === candidate.id) {
+      return false;
+    }
+
+    return intersects(
+      candidateBounds,
+      getComponentBounds(other),
+    );
+  });
+}
+
+export function canPlace(
+  candidate: CircuitComponent,
+  components: CircuitComponent[],
+): boolean {
+  return (
+    isInsideGrid(candidate) &&
+    !hasCollision(candidate, components)
+  );
+}
+
+// Alinha a posição ao quadradinho menor mais próximo.
+export function snapToGrid(value: number): number {
+  return Math.round(value / GRID_UNIT) * GRID_UNIT;
+}
+
+// Procura uma posição livre a partir de um ponto.
+// A busca percorre a grade da esquerda para a direita e de cima para baixo.
+export function findFreePosition(
+  type: ComponentType,
+  desiredX: number,
+  desiredY: number,
+  components: CircuitComponent[],
+): { x: number; y: number } | null {
+  const footprint = getFootprint(type);
+
+  const width = footprint.columns * GRID_UNIT;
+  const height = footprint.rows * GRID_UNIT;
+
+  const startX = Math.max(0, snapToGrid(desiredX));
+  const startY = Math.max(0, snapToGrid(desiredY));
+
+  const maxX = GRID_WIDTH - width;
+  const maxY = GRID_HEIGHT - height;
+
+  // Primeiro tenta exatamente onde o usuário pediu.
+  const initial = {
+    x: Math.min(startX, maxX),
+    y: Math.min(startY, maxY),
+  };
+
+  const initialCandidate = {
+    id: '__placement_test__',
+    type,
+    x: initial.x,
+    y: initial.y,
+    rotation: 0 as const,
+    label: '',
+    value: '',
+  };
+
+  if (canPlace(initialCandidate, components)) {
+    return initial;
+  }
+
+  // Depois procura outras posições livres.
+  const step = GRID_UNIT;
+
+  for (let radius = 1; radius <= 100; radius++) {
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) !== radius) {
+          continue;
+        }
+
+        const x = initial.x + dx * step;
+        const y = initial.y + dy * step;
+
+        if (
+          x < 0 ||
+          y < 0 ||
+          x + width > GRID_WIDTH ||
+          y + height > GRID_HEIGHT
+        ) {
+          continue;
+        }
+
+        const candidate = {
+          ...initialCandidate,
+          x,
+          y,
+        };
+
+        if (canPlace(candidate, components)) {
+          return { x, y };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+
+==================================================
+ARQUIVO: src/components/editor/ComponentLayer.tsx
+==================================================
+
+import React, { useState } from 'react';
+import { StyleSheet, View } from 'react-native';
+import Svg, { Rect } from 'react-native-svg';
+import { Gesture, GestureDetector } from 'react-native-gesture-handler';
+import type { SharedValue } from 'react-native-reanimated';
+
+import type { CircuitComponent } from '../../types/circuit';
+import type { ComponentType } from './ComponentPalette';
+
+import ACSource from '../../../assets/components/ac_power_source.svg';
+import Capacitor from '../../../assets/components/capacitor.svg';
+import CurrentSource from '../../../assets/components/dc_current_source.svg';
+import DCSource from '../../../assets/components/dc_power_source.svg';
+import Diode from '../../../assets/components/diode.svg';
+import GND from '../../../assets/components/gnd.svg';
+import Inductor from '../../../assets/components/inductor.svg';
+import PWMSource from '../../../assets/components/pwm_source.svg';
+import Resistor from '../../../assets/components/resistor.svg';
+
+import ACSourceSelected from '../../../assets/components/ac_power_source.selected.svg';
+import CapacitorSelected from '../../../assets/components/capacitor.selected.svg';
+import CurrentSourceSelected from '../../../assets/components/dc_current_source.selected.svg';
+import DCSourceSelected from '../../../assets/components/dc_power_source.selected.svg';
+import DiodeSelected from '../../../assets/components/diode.selected.svg';
+import GNDSelected from '../../../assets/components/gnd.selected.svg';
+import InductorSelected from '../../../assets/components/inductor.selected.svg';
+import PWMSourceSelected from '../../../assets/components/pwm_source.selected.svg';
+import ResistorSelected from '../../../assets/components/resistor.selected.svg';
+
+import {
+  canPlace,
+  getFootprint,
+  snapToGrid,
+  GRID_UNIT,
+} from './componentGeometry';
+
+import { GRID_WIDTH, GRID_HEIGHT } from './Grid';
+
+const COMPONENT_ICONS: Record<ComponentType, React.ComponentType<any>> = {
+  ac_source: ACSource,
+  capacitor: Capacitor,
+  current_source: CurrentSource,
+  diode: Diode,
+  dc_source: DCSource,
+  gnd: GND,
+  inductor: Inductor,
+  pwm_source: PWMSource,
+  resistor: Resistor,
+};
+
+const SELECTED_ICONS: Record<ComponentType, React.ComponentType<any>> = {
+  ac_source: ACSourceSelected,
+  capacitor: CapacitorSelected,
+  current_source: CurrentSourceSelected,
+  diode: DiodeSelected,
+  dc_source: DCSourceSelected,
+  gnd: GNDSelected,
+  inductor: InductorSelected,
+  pwm_source: PWMSourceSelected,
+  resistor: ResistorSelected,
+};
+
+interface Preview {
+  id: string;
+  x: number;
+  y: number;
+  valid: boolean;
+}
+
+interface ComponentLayerProps {
+  components: CircuitComponent[];
+  selectedId: string | null;
+  scale: SharedValue<number>;
+  parentPanGesture: any;
+  onSelect: (id: string) => void;
+  onMove: (id: string, x: number, y: number) => void;
+}
+
+export default function ComponentLayer({
+  components,
+  selectedId,
+  scale,
+  parentPanGesture,
+  onSelect,
+  onMove,
+}: ComponentLayerProps) {
+  const [preview, setPreview] = useState<Preview | null>(null);
+
+  return (
+    <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
+      {components.map((component) => {
+        const footprint = getFootprint(component.type);
+
+        const width = footprint.columns * GRID_UNIT;
+        const height = footprint.rows * GRID_UNIT;
+
+        const isSelected = component.id === selectedId;
+        const isDragging = preview?.id === component.id;
+
+        const displayedX = isDragging ? preview.x : component.x;
+        const displayedY = isDragging ? preview.y : component.y;
+
+        const Icon = isSelected
+          ? SELECTED_ICONS[component.type]
+          : COMPONENT_ICONS[component.type];
+
+        const pan = Gesture.Pan()
+          .runOnJS(true)
+          .maxPointers(1)
+          .blocksExternalGesture(parentPanGesture)
+          .onBegin(() => {
+            onSelect(component.id);
+
+            setPreview({
+              id: component.id,
+              x: component.x,
+              y: component.y,
+              valid: true,
+            });
+          })
+          .onUpdate((event) => {
+            const zoom = scale.value || 1;
+
+            const candidateX = snapToGrid(
+              component.x + event.translationX / zoom,
+            );
+
+            const candidateY = snapToGrid(
+              component.y + event.translationY / zoom,
+            );
+
+            const candidate: CircuitComponent = {
+              ...component,
+              x: candidateX,
+              y: candidateY,
+            };
+
+            const valid = canPlace(candidate, components);
+
+            const visualX = Math.max(
+              0,
+              Math.min(GRID_WIDTH - width, candidateX),
+            );
+
+            const visualY = Math.max(
+              0,
+              Math.min(GRID_HEIGHT - height, candidateY),
+            );
+
+            setPreview({
+              id: component.id,
+              x: visualX,
+              y: visualY,
+              valid,
+            });
+          })
+          .onEnd((event) => {
+            const zoom = scale.value || 1;
+
+            const finalX = snapToGrid(
+              component.x + event.translationX / zoom,
+            );
+
+            const finalY = snapToGrid(
+              component.y + event.translationY / zoom,
+            );
+
+            const candidate: CircuitComponent = {
+              ...component,
+              x: finalX,
+              y: finalY,
+            };
+
+            if (canPlace(candidate, components)) {
+              onMove(component.id, finalX, finalY);
+            }
+
+            setPreview(null);
+          })
+          .onFinalize(() => {
+            setPreview(null);
+          });
+
+        return (
+          <GestureDetector key={component.id} gesture={pan}>
+            <View
+              style={[
+                styles.component,
+                {
+                  left: displayedX,
+                  top: displayedY,
+                  width,
+                  height,
+                },
+              ]}
+            >
+              {isDragging && !preview.valid && (
+                <Svg
+                  pointerEvents="none"
+                  width={width}
+                  height={height}
+                  style={StyleSheet.absoluteFill}
+                >
+                  <Rect
+                    x={1}
+                    y={1}
+                    width={width - 2}
+                    height={height - 2}
+                    fill="rgba(255, 45, 45, 0.20)"
+                    stroke="#FF3030"
+                    strokeWidth={2}
+                  />
+                </Svg>
+              )}
+
+              <Icon width={width} height={height} />
+            </View>
+          </GestureDetector>
+        );
+      })}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  component: {
+    position: 'absolute',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});
+
+
+==================================================
+ARQUIVO: src/components/editor/ComponentPalette.tsx
+==================================================
+
+import React from 'react';
+
+import {
+  View,
+  Text,
+  ScrollView,
+  Pressable,
+  StyleSheet,
+} from 'react-native';
+
+import type { SvgProps } from 'react-native-svg';
+
+import ACSource from '../../../assets/components/ac_power_source.svg';
+import Capacitor from '../../../assets/components/capacitor.svg';
+import CurrentSource from '../../../assets/components/dc_current_source.svg';
+import Diode from '../../../assets/components/diode.svg';
+import DCSource from '../../../assets/components/dc_power_source.svg';
+import GND from '../../../assets/components/gnd.svg';
+import Inductor from '../../../assets/components/inductor.svg';
+import PWMSource from '../../../assets/components/pwm_source.svg';
+import Resistor from '../../../assets/components/resistor.svg';
+
+type ComponentType =
+  | 'ac_source'
+  | 'capacitor'
+  | 'current_source'
+  | 'diode'
+  | 'dc_source'
+  | 'gnd'
+  | 'inductor'
+  | 'pwm_source'
+  | 'resistor';
+
+type ComponentItem = {
+  id: ComponentType;
+  label: string;
+  Icon: React.FC<SvgProps>;
+};
+
+const COMPONENTS: ComponentItem[] = [
+  { id: 'ac_source', label: 'AC', Icon: ACSource },
+  { id: 'dc_source', label: 'DC', Icon: DCSource },
+  { id: 'current_source', label: 'Corrente', Icon: CurrentSource },
+  { id: 'resistor', label: 'Resistor', Icon: Resistor },
+  { id: 'capacitor', label: 'Capacitor', Icon: Capacitor },
+  { id: 'inductor', label: 'Indutor', Icon: Inductor },
+  { id: 'diode', label: 'Diodo', Icon: Diode },
+  { id: 'pwm_source', label: 'PWM', Icon: PWMSource },
+  { id: 'gnd', label: 'GND', Icon: GND },
+];
+
+interface ComponentPaletteProps {
+  selected: ComponentType | null;
+  onSelect: (id: ComponentType) => void;
+}
+
+export type { ComponentType };
+
+export default function ComponentPalette({
+  selected,
+  onSelect,
+}: ComponentPaletteProps) {
+  return (
+    <View style={styles.container}>
+      <ScrollView
+        horizontal
+        showsHorizontalScrollIndicator={false}
+        contentContainerStyle={styles.content}
+        keyboardShouldPersistTaps="handled"
+      >
+        {COMPONENTS.map((item) => {
+          const active = selected === item.id;
+          const Icon = item.Icon;
+
+          return (
+            <Pressable
+              key={item.id}
+              onPress={() => onSelect(item.id)}
+              style={[
+                styles.item,
+                active && styles.activeItem,
+              ]}
+            >
+              <Icon width={34} height={34} />
+
+              <Text style={styles.label}>
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    height: 82,
+    backgroundColor: '#303030',
+    borderBottomWidth: 1,
+    borderBottomColor: '#454545',
+  },
+
+  content: {
+    alignItems: 'center',
+    paddingHorizontal: 10,
+    gap: 8,
+  },
+
+  item: {
+    width: 66,
+    height: 72,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderRadius: 8,
+    gap: 3,
+  },
+
+  activeItem: {
+    backgroundColor: '#155A91',
+  },
+
+  label: {
+    color: '#D5DCE5',
+    fontSize: 10,
+  },
+});
+
+
+==================================================
+ARQUIVO: src/components/editor/EditorToolbar.tsx
+==================================================
+
+import React from 'react';
+import {
+  View,
+  Text,
+  Pressable,
+  StyleSheet,
+} from 'react-native';
+
+export type EditorTool = 'select' | 'hand';
+
+interface EditorToolbarProps {
+  activeTool: EditorTool;
+  onChangeTool: (tool: EditorTool) => void;
+}
+
+export default function EditorToolbar({
+  activeTool,
+  onChangeTool,
+}: EditorToolbarProps) {
+  return (
+    <View style={styles.container}>
+      <Pressable
+        style={[
+          styles.tool,
+          activeTool === 'select' && styles.activeTool,
+        ]}
+        onPress={() => onChangeTool('select')}
+      >
+        <Text style={styles.toolText}>↖ Selecionar</Text>
+      </Pressable>
+
+      <Pressable
+        style={[
+          styles.tool,
+          activeTool === 'hand' && styles.activeTool,
+        ]}
+        onPress={() => onChangeTool('hand')}
+      >
+        <Text style={styles.toolText}>✋ Mão</Text>
+      </Pressable>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flexDirection: 'row',
+    padding: 10,
+    gap: 10,
+    backgroundColor: '#111E30',
+    borderBottomWidth: 1,
+    borderBottomColor: '#29394D',
+  },
+  tool: {
+    paddingHorizontal: 15,
+    paddingVertical: 10,
+    borderRadius: 8,
+    backgroundColor: '#1B2B40',
+  },
+  activeTool: {
+    backgroundColor: '#155A91',
+    borderWidth: 1,
+    borderColor: '#70B9FF',
+  },
+  toolText: {
+    color: '#FFFFFF',
+    fontSize: 12,
+  },
+});
+
+
+==================================================
+ARQUIVO: src/components/editor/Grid.tsx
+==================================================
+
+import React from 'react';
+
+import Svg, {
+  Path,
+  Rect,
+} from 'react-native-svg';
+
+import Animated, {
+  useAnimatedProps,
+  type SharedValue,
+} from 'react-native-reanimated';
+
+const AnimatedPath =
+  Animated.createAnimatedComponent(Path);
+
+const AnimatedRect =
+  Animated.createAnimatedComponent(Rect);
+
+const COLUMNS = 24;
+const ROWS = 16;
+const SUBDIVISIONS = 4;
+const UNIT_SIZE = 10;
+
+export const GRID_WIDTH =
+  COLUMNS * SUBDIVISIONS * UNIT_SIZE;
+
+export const GRID_HEIGHT =
+  ROWS * SUBDIVISIONS * UNIT_SIZE;
+
+function createGridPath() {
+  let path = '';
+
+  for (let x = UNIT_SIZE; x < GRID_WIDTH; x += UNIT_SIZE) {
+    path += `M ${x} 0 V ${GRID_HEIGHT} `;
+  }
+
+  for (let y = UNIT_SIZE; y < GRID_HEIGHT; y += UNIT_SIZE) {
+    path += `M 0 ${y} H ${GRID_WIDTH} `;
+  }
+
+  return path;
+}
+
+const gridPath = createGridPath();
+
+interface GridProps {
+  zoom: SharedValue<number>;
+}
+
+export default function Grid({ zoom }: GridProps) {
+
+  // Compensa a espessura durante o zoom.
+  const animatedPathProps = useAnimatedProps(() => ({
+    strokeWidth: 0.7 / zoom.value,
+  }));
+
+  const animatedBorderProps = useAnimatedProps(() => ({
+    strokeWidth: 0.8 / zoom.value,
+  }));
+
+  return (
+    <Svg
+      width={GRID_WIDTH}
+      height={GRID_HEIGHT}
+      viewBox={`0 0 ${GRID_WIDTH} ${GRID_HEIGHT}`}
+    >
+      <AnimatedPath
+        d={gridPath}
+        stroke="#7890AA"
+        strokeOpacity={0.27}
+        fill="none"
+        animatedProps={animatedPathProps}
+      />
+
+      <AnimatedRect
+        x={0.4}
+        y={0.4}
+        width={GRID_WIDTH - 0.8}
+        height={GRID_HEIGHT - 0.8}
+        stroke="#91AFCB"
+        strokeOpacity={0.75}
+        fill="none"
+        animatedProps={animatedBorderProps}
+      />
+    </Svg>
+  );
+}
+
+
+==================================================
+ARQUIVO: src/components/editor/SimulationBar.tsx
+==================================================
+
+import React from 'react';
+
+import {
+  View,
+  Text,
+  Pressable,
+  StyleSheet,
+} from 'react-native';
+
+import {
+  Save,
+  Play,
+  Pause,
+  Square,
+  Camera,
+  Wrench,
+} from 'lucide-react-native';
+
+interface SimulationBarProps {
+  isRunning: boolean;
+  onSave: () => void;
+  onRun: () => void;
+  onPause: () => void;
+  onStop: () => void;
+  onScreenshot: () => void;
+  onTools: () => void;
+  toolsActive: boolean;
+}
+
+export default function SimulationBar({
+  isRunning,
+  onSave,
+  onRun,
+  onPause,
+  onStop,
+  onScreenshot,
+  onTools,
+  toolsActive,
+}: SimulationBarProps) {
+  return (
+    <View style={styles.container}>
+      <Action icon={<Save />} label="Salvar" onPress={onSave} />
+
+      <Action
+        icon={<Play color="#F4DF00" />}
+        label="Simular"
+        onPress={onRun}
+        active={!isRunning}
+      />
+
+      <Action
+        icon={<Pause />}
+        label="Pausar"
+        onPress={onPause}
+        active={isRunning}
+      />
+
+      <Action
+        icon={<Square />}
+        label="Parar"
+        onPress={onStop}
+      />
+
+      <Action
+        icon={<Camera />}
+        label="Capturar"
+        onPress={onScreenshot}
+      />
+
+      <Action
+        icon={<Wrench color={toolsActive ? '#FFD43B' : '#D5DCE5'} />}
+        label="Ferramentas"
+        onPress={onTools}
+        active={toolsActive}
+      />
+    </View>
+  );
+}
+
+function Action({
+  icon,
+  label,
+  onPress,
+  active = false,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onPress: () => void;
+  active?: boolean;
+}) {
+  return (
+    <Pressable
+      style={styles.action}
+      onPress={onPress}
+      hitSlop={5}
+    >
+      <View style={active ? styles.activeIcon : undefined}>
+        {icon}
+      </View>
+
+      <Text style={styles.label}>{label}</Text>
+    </Pressable>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    height: 76,
+    backgroundColor: '#303030',
+    borderTopWidth: 1,
+    borderTopColor: '#454545',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingHorizontal: 2,
+  },
+
+  action: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+  },
+
+  activeIcon: {
+    opacity: 1,
+  },
+
+  label: {
+    fontSize: 9,
+    color: '#D5DCE5',
+    textAlign: 'center',
+  },
+});
+
+
+==================================================
+ARQUIVO: src/components/editor/Viewport.tsx
+==================================================
+
+import React from 'react';
+
+import {
+  View,
+  StyleSheet,
+  LayoutChangeEvent,
+} from 'react-native';
+
+import Animated, {
+  useSharedValue,
+  useAnimatedStyle,
+} from 'react-native-reanimated';
+
+import {
+  Gesture,
+  GestureDetector,
+} from 'react-native-gesture-handler';
+
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import Grid, {
+  GRID_WIDTH,
+  GRID_HEIGHT,
+} from './Grid';
+
+import ComponentLayer from './ComponentLayer';
+import type { CircuitComponent } from '../../types/circuit';
+
+interface ViewportProps {
+  components: CircuitComponent[];
+  selectedId: string | null;
+  onSelect: (id: string) => void;
+  onMove: (id: string, x: number, y: number) => void;
+  onBackgroundPress: () => void;
+  onVisibleCenterChange: (x: number, y: number) => void;
+}
+
+const MIN_ZOOM = 0.5;
+const MAX_ZOOM = 8;
+const MIN_VISIBLE_PERCENT = 0.10;
+const BOTTOM_EXTRA_SPACE = 24;
+
+export default function Viewport({
+  components,
+  selectedId,
+  onSelect,
+  onMove,
+  onBackgroundPress,
+  onVisibleCenterChange,
+}: ViewportProps) {
+  const insets = useSafeAreaInsets();
+
+  const scale = useSharedValue(1);
+
+  const translateX = useSharedValue(0);
+  const translateY = useSharedValue(0);
+
+  const viewportWidth = useSharedValue(0);
+  const viewportHeight = useSharedValue(0);
+
+  const bottomInset = useSharedValue(0);
+
+  const panStartX = useSharedValue(0);
+  const panStartY = useSharedValue(0);
+
+  const initialScale = useSharedValue(1);
+
+  const focalContentX = useSharedValue(0);
+  const focalContentY = useSharedValue(0);
+
+  const initialized = useSharedValue(false);
+
+  // Converte o centro da tela para coordenadas internas da grade.
+  const reportVisibleCenter = (
+    tx: number,
+    ty: number,
+    zoom: number,
+  ) => {
+    if (
+      viewportWidth.value <= 0 ||
+      viewportHeight.value <= 0 ||
+      zoom <= 0
+    ) {
+      return;
+    }
+
+    const centerX = (viewportWidth.value / 2 - tx) / zoom;
+    const centerY = (viewportHeight.value / 2 - ty) / zoom;
+
+    onVisibleCenterChange(centerX, centerY);
+  };
+
+  const clampHorizontal = (
+    position: number,
+    viewportSize: number,
+    contentSize: number,
+  ) => {
+    'worklet';
+
+    const minimumVisible =
+      Math.min(viewportSize, contentSize) * MIN_VISIBLE_PERCENT;
+
+    const minPosition = minimumVisible - contentSize;
+    const maxPosition = viewportSize - minimumVisible;
+
+    return Math.max(
+      minPosition,
+      Math.min(maxPosition, position),
+    );
+  };
+
+  const clampVertical = (
+    position: number,
+    viewportSize: number,
+    contentSize: number,
+    bottomSpace: number,
+  ) => {
+    'worklet';
+
+    const usableHeight = Math.max(1, viewportSize - bottomSpace);
+
+    const minimumVisible =
+      Math.min(usableHeight, contentSize) * MIN_VISIBLE_PERCENT;
+
+    const minPosition = minimumVisible - contentSize;
+    const maxPosition = usableHeight - minimumVisible;
+
+    return Math.max(
+      minPosition,
+      Math.min(maxPosition, position),
+    );
+  };
+
+  const applyLimits = (
+    x: number,
+    y: number,
+    zoom: number,
+  ) => {
+    'worklet';
+
+    const contentWidth = GRID_WIDTH * zoom;
+    const contentHeight = GRID_HEIGHT * zoom;
+
+    const bottomSpace =
+      bottomInset.value + BOTTOM_EXTRA_SPACE;
+
+    return {
+      x: clampHorizontal(
+        x,
+        viewportWidth.value,
+        contentWidth,
+      ),
+
+      y: clampVertical(
+        y,
+        viewportHeight.value,
+        contentHeight,
+        bottomSpace,
+      ),
+    };
+  };
+
+  const handleLayout = (event: LayoutChangeEvent) => {
+    const { width, height } = event.nativeEvent.layout;
+
+    viewportWidth.value = width;
+    viewportHeight.value = height;
+    bottomInset.value = insets.bottom;
+
+    if (!initialized.value) {
+      const initial = applyLimits(
+        (width - GRID_WIDTH) / 2,
+        (height - GRID_HEIGHT) / 2,
+        scale.value,
+      );
+
+      translateX.value = initial.x;
+      translateY.value = initial.y;
+
+      initialized.value = true;
+
+      reportVisibleCenter(
+        initial.x,
+        initial.y,
+        scale.value,
+      );
+    }
+  };
+
+  // Movimento da grade.
+  const panGesture = Gesture.Pan()
+    .runOnJS(true)
+    .maxPointers(1)
+    .onStart(() => {
+      panStartX.value = translateX.value;
+      panStartY.value = translateY.value;
+
+      onBackgroundPress();
+    })
+    .onUpdate((event) => {
+      const next = applyLimits(
+        panStartX.value + event.translationX,
+        panStartY.value + event.translationY,
+        scale.value,
+      );
+
+      translateX.value = next.x;
+      translateY.value = next.y;
+
+      reportVisibleCenter(
+        next.x,
+        next.y,
+        scale.value,
+      );
+    });
+
+  // Zoom com foco no ponto entre os dedos.
+  const pinchGesture = Gesture.Pinch()
+    .runOnJS(true)
+    .onStart((event) => {
+      initialScale.value = scale.value;
+
+      focalContentX.value =
+        (event.focalX - translateX.value) / scale.value;
+
+      focalContentY.value =
+        (event.focalY - translateY.value) / scale.value;
+    })
+    .onUpdate((event) => {
+      const nextScale = Math.max(
+        MIN_ZOOM,
+        Math.min(MAX_ZOOM, initialScale.value * event.scale),
+      );
+
+      scale.value = nextScale;
+
+      const desiredX =
+        event.focalX - focalContentX.value * nextScale;
+
+      const desiredY =
+        event.focalY - focalContentY.value * nextScale;
+
+      const next = applyLimits(
+        desiredX,
+        desiredY,
+        nextScale,
+      );
+
+      translateX.value = next.x;
+      translateY.value = next.y;
+
+      reportVisibleCenter(
+        next.x,
+        next.y,
+        nextScale,
+      );
+    });
+
+  const gestures = Gesture.Simultaneous(
+    panGesture,
+    pinchGesture,
+  );
+
+  const translationStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: translateX.value },
+      { translateY: translateY.value },
+    ],
+  }));
+
+  const zoomStyle = useAnimatedStyle(() => ({
+    transform: [{ scale: scale.value }],
+    transformOrigin: 'top left',
+  }));
+
+  return (
+    <View style={styles.container}>
+      <GestureDetector gesture={gestures}>
+        <View
+          style={styles.workspace}
+          onLayout={handleLayout}
+        >
+          <Animated.View
+            style={[
+              styles.gridContainer,
+              translationStyle,
+            ]}
+          >
+            <Animated.View
+              style={[
+                styles.zoomContainer,
+                zoomStyle,
+              ]}
+            >
+              <Grid zoom={scale} />
+
+              <ComponentLayer
+                components={components}
+                selectedId={selectedId}
+                scale={scale}
+                parentPanGesture={panGesture}
+                onSelect={onSelect}
+                onMove={onMove}
+              />
+            </Animated.View>
+          </Animated.View>
+        </View>
+      </GestureDetector>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#080F19',
+  },
+
+  workspace: {
+    flex: 1,
+    overflow: 'hidden',
+    backgroundColor: '#080F19',
+  },
+
+  gridContainer: {
+    position: 'absolute',
+    left: 0,
+    top: 0,
+    width: GRID_WIDTH,
+    height: GRID_HEIGHT,
+  },
+
+  zoomContainer: {
+    width: GRID_WIDTH,
+    height: GRID_HEIGHT,
+  },
+});
+
+
+==================================================
+ARQUIVO: src/components/home/EmptyProjects.tsx
+==================================================
+
+
+==================================================
+ARQUIVO: src/components/home/ProjectCard.tsx
+==================================================
+
+
+==================================================
+ARQUIVO: src/core/circuit/CircuitDocument.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/core/circuit/Component.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/core/circuit/Connection.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/core/simulation/MNA.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/core/simulation/Solver.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/navigation/AppNavigator.tsx
+==================================================
+
+import React, { useState } from 'react';
+
+import HomeScreen from '../screens/HomeScreen';
+import EditorScreen from '../screens/EditorScreen';
+
+export default function AppNavigator() {
+  const [currentScreen, setCurrentScreen] = useState<'home' | 'editor'>('home');
+
+  if (currentScreen === 'editor') {
+    return (
+      <EditorScreen
+        onBack={() => setCurrentScreen('home')}
+      />
+    );
+  }
+
+  return (
+    <HomeScreen
+      onNewProject={() => setCurrentScreen('editor')}
+    />
+  );
+}
+
+
+==================================================
+ARQUIVO: src/screens/EditorScreen.tsx
+==================================================
+
+import React, { useRef, useState } from 'react';
+
+import {
+  View,
+  Text,
+  Pressable,
+  StyleSheet,
+  StatusBar,
+  Alert,
+} from 'react-native';
+
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { createDefaultComponent } from '../components/editor/componentDefaults';
+
+import CircularValueSelector, {
+  formatParameter,
+} from '../components/editor/CircularValueSelector';
+
+import Viewport from '../components/editor/Viewport';
+
+import ComponentPalette, {
+  type ComponentType,
+} from '../components/editor/ComponentPalette';
+
+import SimulationBar from '../components/editor/SimulationBar';
+
+import {
+  findFreePosition,
+  getFootprint,
+  GRID_UNIT,
+} from '../components/editor/componentGeometry';
+
+import type { CircuitComponent } from '../types/circuit';
+
+interface EditorScreenProps {
+  onBack: () => void;
+}
+
+const COMPONENT_PREFIX: Record<ComponentType, string> = {
+  ac_source: 'V',
+  capacitor: 'C',
+  current_source: 'I',
+  diode: 'D',
+  dc_source: 'V',
+  gnd: 'GND',
+  inductor: 'L',
+  pwm_source: 'VP',
+  resistor: 'R',
+};
+
+export default function EditorScreen({ onBack }: EditorScreenProps) {
+  const insets = useSafeAreaInsets();
+
+  const [components, setComponents] = useState<CircuitComponent[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [isRunning, setIsRunning] = useState(false);
+  const [isValueSelectorOpen, setIsValueSelectorOpen] = useState(false);
+
+  const visibleCenter = useRef({
+    x: 480,
+    y: 320,
+  });
+
+  const addComponent = (type: ComponentType) => {
+    setComponents((current) => {
+      const prefix = COMPONENT_PREFIX[type];
+
+      const count =
+        current.filter((item) => item.label.startsWith(prefix)).length + 1;
+
+      const footprint = getFootprint(type);
+
+      const desiredX =
+        visibleCenter.current.x -
+        (footprint.columns * GRID_UNIT) / 2;
+
+      const desiredY =
+        visibleCenter.current.y -
+        (footprint.rows * GRID_UNIT) / 2;
+
+      const position = findFreePosition(
+        type,
+        desiredX,
+        desiredY,
+        current,
+      );
+
+      if (!position) {
+        Alert.alert(
+          'Sem espaço disponível',
+          'Não foi encontrada uma posição livre para este componente.',
+        );
+
+        return current;
+      }
+
+      const newComponent = createDefaultComponent(
+        `${type}-${Date.now()}-${current.length}`,
+        type,
+        position.x,
+        position.y,
+        `${prefix}${count}`,
+      );
+
+      setSelectedId(newComponent.id);
+      setIsValueSelectorOpen(false);
+
+      return [...current, newComponent];
+    });
+  };
+
+  const moveComponent = (id: string, x: number, y: number) => {
+    setComponents((current) =>
+      current.map((component) =>
+        component.id === id
+          ? { ...component, x, y }
+          : component,
+      ),
+    );
+  };
+
+  const selectedComponent = components.find(
+    (component) => component.id === selectedId,
+  );
+
+  const selectedParameter = selectedComponent?.parameters?.[0];
+
+  const updateParameter = (
+    updatedParameter: NonNullable<
+      CircuitComponent['parameters']
+    >[number],
+  ) => {
+    if (!selectedId) return;
+
+    setComponents((current) =>
+      current.map((component) => {
+        if (component.id !== selectedId) return component;
+
+        const parameters = (component.parameters ?? []).map(
+          (parameter) =>
+            parameter.key === updatedParameter.key
+              ? updatedParameter
+              : parameter,
+        );
+
+        return {
+          ...component,
+          parameters,
+          value:
+            parameters.length > 0
+              ? parameters.map(formatParameter).join(' · ')
+              : component.value,
+        };
+      }),
+    );
+  };
+
+  const toggleValueSelector = () => {
+    if (!selectedParameter) {
+      Alert.alert(
+        'Nenhum componente selecionado',
+        'Selecione um componente que possua um parâmetro ajustável.',
+      );
+      return;
+    }
+
+    setIsValueSelectorOpen((current) => !current);
+  };
+
+  return (
+    <View style={styles.container}>
+      <StatusBar barStyle="light-content" />
+
+      <View
+        style={[
+          styles.header,
+          { paddingTop: insets.top + 8 },
+        ]}
+      >
+        <Pressable onPress={onBack}>
+          <Text style={styles.back}>← Voltar</Text>
+        </Pressable>
+
+        <Text style={styles.logo}>CircuitLab</Text>
+
+        <View style={{ width: 45 }} />
+      </View>
+
+      <ComponentPalette
+        selected={null}
+        onSelect={addComponent}
+      />
+
+      <View style={styles.viewport}>
+        <Viewport
+          components={components}
+          selectedId={selectedId}
+          onSelect={(id) => {
+            setSelectedId(id);
+            setIsValueSelectorOpen(false);
+          }}
+          onMove={moveComponent}
+          onBackgroundPress={() => {
+            setSelectedId(null);
+            setIsValueSelectorOpen(false);
+          }}
+          onVisibleCenterChange={(x, y) => {
+            visibleCenter.current = { x, y };
+          }}
+        />
+
+        {isValueSelectorOpen && selectedParameter && (
+          <CircularValueSelector
+            key={`${selectedComponent?.id}-${selectedParameter.key}`}
+            parameter={selectedParameter}
+            onChange={updateParameter}
+          />
+        )}
+      </View>
+
+      <View style={{ paddingBottom: insets.bottom }}>
+        <SimulationBar
+          isRunning={isRunning}
+          toolsActive={isValueSelectorOpen}
+          onTools={toggleValueSelector}
+          onSave={() =>
+            Alert.alert(
+              'Salvar',
+              'O sistema de projetos será integrado nesta ação.',
+            )
+          }
+          onRun={() => {
+            setIsRunning(true);
+            Alert.alert(
+              'Simulação',
+              'O motor de simulação será integrado nesta ação.',
+            );
+          }}
+          onPause={() => setIsRunning(false)}
+          onStop={() => setIsRunning(false)}
+          onScreenshot={() =>
+            Alert.alert(
+              'Captura',
+              'Captura ainda não implementada.',
+            )
+          }
+        />
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#080F19',
+  },
+
+  header: {
+    paddingHorizontal: 20,
+    paddingBottom: 12,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    backgroundColor: '#303030',
+  },
+
+  back: {
+    color: '#70B9FF',
+    fontSize: 14,
+  },
+
+  logo: {
+    color: '#FFFFFF',
+    fontSize: 17,
+    fontWeight: 'bold',
+  },
+
+  viewport: {
+    flex: 1,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+});
+
+
+==================================================
+ARQUIVO: src/screens/HomeScreen.tsx
+==================================================
+
+import {
+  View,
+  Text,
+  StyleSheet,
+  ScrollView,
+  Pressable,
+  StatusBar,
+} from 'react-native';
+
+interface HomeScreenProps {
+  onNewProject: () => void;
+}
+
+const projects = [
+  {
+    id: '1',
+    name: 'Fonte simétrica',
+    description: 'Fonte linear de alimentação',
+    type: 'DC',
+  },
+  {
+    id: '2',
+    name: 'Oscilador CMOS',
+    description: 'Oscilador de duas fases',
+    type: 'Transient',
+  },
+];
+
+export default function HomeScreen({ onNewProject }: HomeScreenProps) {
+  return (
+    <View style={styles.container}>
+      <StatusBar barStyle="light-content" />
+
+      <ScrollView contentContainerStyle={styles.content}>
+        <View style={styles.header}>
+          <Text style={styles.logo}>CircuitLab</Text>
+          <Text style={styles.version}>BETA</Text>
+        </View>
+
+        <View style={styles.welcome}>
+          <Text style={styles.greeting}>WORKSPACE</Text>
+          <Text style={styles.title}>Seus circuitos.</Text>
+          <Text style={styles.subtitle}>
+            Crie, simule e organize seus projetos eletrônicos.
+          </Text>
+        </View>
+
+        <Pressable
+          style={styles.newProject}
+          onPress={onNewProject}
+        >
+          <Text style={styles.plus}>＋</Text>
+          <View>
+            <Text style={styles.newProjectTitle}>Novo circuito</Text>
+            <Text style={styles.newProjectSubtitle}>
+              Comece um projeto do zero
+            </Text>
+          </View>
+        </Pressable>
+
+        <View style={styles.sectionHeader}>
+          <Text style={styles.sectionTitle}>Projetos recentes</Text>
+          <Text style={styles.projectCount}>{projects.length} projetos</Text>
+        </View>
+
+        {projects.map((project) => (
+          <Pressable key={project.id} style={styles.projectCard}>
+            <View style={styles.projectIcon}>
+              <Text style={styles.projectIconText}>⌘</Text>
+            </View>
+
+            <View style={styles.projectInfo}>
+              <Text style={styles.projectName}>{project.name}</Text>
+              <Text style={styles.projectDescription}>
+                {project.description}
+              </Text>
+            </View>
+
+            <Text style={styles.projectType}>{project.type}</Text>
+          </Pressable>
+        ))}
+
+        <Text style={styles.footer}>
+          CIRCUITLAB · ELECTRONIC DESIGN & SIMULATION
+        </Text>
+      </ScrollView>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  container: {
+    flex: 1,
+    backgroundColor: '#0B1422',
+  },
+  content: {
+    padding: 24,
+    paddingTop: 55,
+    paddingBottom: 40,
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  logo: {
+    color: '#FFFFFF',
+    fontSize: 23,
+    fontWeight: 'bold',
+  },
+  version: {
+    color: '#70B9FF',
+    fontSize: 11,
+    letterSpacing: 2,
+  },
+  welcome: {
+    marginTop: 65,
+    marginBottom: 30,
+  },
+  greeting: {
+    color: '#70B9FF',
+    fontSize: 11,
+    letterSpacing: 3,
+    fontWeight: 'bold',
+  },
+  title: {
+    color: '#FFFFFF',
+    fontSize: 34,
+    fontWeight: 'bold',
+    marginTop: 12,
+  },
+  subtitle: {
+    color: '#9EADC0',
+    fontSize: 14,
+    marginTop: 10,
+    lineHeight: 22,
+  },
+  newProject: {
+    backgroundColor: '#155A91',
+    borderRadius: 14,
+    padding: 20,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 15,
+    marginBottom: 40,
+  },
+  plus: {
+    color: '#FFFFFF',
+    fontSize: 32,
+  },
+  newProjectTitle: {
+    color: '#FFFFFF',
+    fontSize: 16,
+    fontWeight: 'bold',
+  },
+  newProjectSubtitle: {
+    color: '#C9E3F8',
+    fontSize: 12,
+    marginTop: 5,
+  },
+  sectionHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 16,
+  },
+  sectionTitle: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: 'bold',
+  },
+  projectCount: {
+    color: '#8293A9',
+    fontSize: 12,
+  },
+  projectCard: {
+    backgroundColor: '#172438',
+    borderRadius: 13,
+    padding: 16,
+    marginBottom: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  projectIcon: {
+    width: 43,
+    height: 43,
+    borderRadius: 10,
+    backgroundColor: '#243D5C',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  projectIconText: {
+    color: '#8CCAFF',
+    fontSize: 22,
+  },
+  projectInfo: {
+    flex: 1,
+    marginLeft: 13,
+  },
+  projectName: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: 'bold',
+  },
+  projectDescription: {
+    color: '#8D9CB0',
+    fontSize: 11,
+    marginTop: 5,
+  },
+  projectType: {
+    color: '#8CCAFF',
+    fontSize: 10,
+  },
+  footer: {
+    color: '#52647B',
+    fontSize: 9,
+    letterSpacing: 1,
+    textAlign: 'center',
+    marginTop: 50,
+  },
+});
+
+
+==================================================
+ARQUIVO: src/services/ProjectStorage.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/theme/colors.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/theme/spacing.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/types/circuit.ts
+==================================================
+
+import type { ComponentType } from '../components/editor/ComponentPalette';
+
+export type ElectricalDimension =
+  | 'resistance'
+  | 'capacitance'
+  | 'inductance'
+  | 'voltage'
+  | 'current'
+  | 'frequency'
+  | 'phase'
+  | 'time'
+  | 'duty_cycle';
+
+export interface ElectricalParameter {
+  key: string;
+  name: string;
+  dimension: ElectricalDimension;
+
+  // Valor sempre armazenado na unidade-base do SI.
+  // Exemplos: 1000 ohms, 0.000001 farads, 60 hertz.
+  siValue: number;
+
+  // Unidade usada para apresentar o valor ao usuário.
+  displayUnit: string;
+}
+
+export interface CircuitComponent {
+  id: string;
+  type: ComponentType;
+
+  x: number;
+  y: number;
+
+  rotation: 0 | 90 | 180 | 270;
+  flipX?: boolean;
+  flipY?: boolean;
+
+  // Identificador: R1, C1, V1...
+  label: string;
+
+  // Campo legado de apresentação.
+  // Os valores elétricos reais ficam em parameters.
+  value: string;
+
+  parameters?: ElectricalParameter[];
+
+  // Modelo específico, especialmente útil para diodos.
+  model?: string;
+
+  showLabel?: boolean;
+  showValue?: boolean;
+
+  locked?: boolean;
+}
+
+export interface Point {
+  x: number;
+  y: number;
+}
+
+
+==================================================
+ARQUIVO: src/types/Project.ts
+==================================================
+
+
+==================================================
+ARQUIVO: src/types/svg.d.ts
+==================================================
+
+declare module '*.svg' {
+  import React from 'react';
+  import { SvgProps } from 'react-native-svg';
+
+  const content: React.FC<SvgProps>;
+  export default content;
+}

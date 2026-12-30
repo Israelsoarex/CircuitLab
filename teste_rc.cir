@@ -1,0 +1,13 @@
+* CircuitLab - Teste RC
+V1 in 0 DC 0 PULSE(0 5 0 1u 1u 5m 10m)
+R1 in out 1k
+C1 out 0 1u
+
+.tran 10u 20m
+.control
+run
+print v(in) v(out)
+plot v(in) v(out)
+.endc
+
+.end
